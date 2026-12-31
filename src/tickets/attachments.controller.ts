@@ -11,18 +11,16 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Public, TakesApiKeys } from '../auth/auth.guard';
-import { Db, newId } from '../db';
+import { Db } from '../db';
 import { ENV } from '../env';
 import type { Env } from '../env';
 import { fail, notFound } from '../errors';
 import { Access, InOrg } from '../orgs/access';
 import type { Ctx, VisitorCtx } from '../orgs/access';
 import { isStaff } from '../orgs/defaults';
+import { MAX_FILE_SIZE, acceptedType, saveFile } from './files';
 import { attachmentUrl } from './tickets.service';
 
-// The same limit and types as lib/rules.ts in the web app.
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
-const ACCEPTED = /\.(pdf|docx?|xlsx?|csv|txt|zip)$/i;
 /** Shown in the page. Everything else downloads, because an SVG or HTML file could run scripts on this site. */
 const INLINE = /^image\/(png|jpeg|gif|webp|avif)$/;
 
@@ -51,36 +49,23 @@ export class AttachmentsController {
   )
   async upload(@InOrg() { org, user }: Ctx, @UploadedFile() file?: Upload) {
     if (!file) return fail(400, 'invalid_input', 'Choose a file to attach.');
-    const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(file.mimetype)
-      ? file.mimetype.toLowerCase()
-      : 'application/octet-stream';
-    if (!contentType.startsWith('image/') && !ACCEPTED.test(file.originalname))
+    const contentType = acceptedType(file.originalname, file.mimetype);
+    if (!contentType)
       return fail(
         415,
         'file_type',
         'This file type is not accepted. Attach an image, PDF, Word, Excel, CSV, text or ZIP file.',
       );
-    const id = newId();
-    const fileName = file.originalname.slice(-200);
-    await this.env.FILES.put(`${org.id}/${id}`, new Uint8Array(file.buffer));
-    await this.db
-      .sql(
-        'insert into attachments (id, organization_id, uploaded_by, file_name, size, content_type) values (?, ?, ?, ?, ?, ?)',
-        id,
-        org.id,
-        user.isKey ? null : user.id,
-        fileName,
-        file.size,
-        contentType,
-      )
-      .run();
-    return {
-      id,
-      fileName,
-      size: file.size,
+    const saved = await saveFile(
+      this.env,
+      this.db,
+      org.id,
+      user.isKey ? null : user.id,
+      file.originalname,
       contentType,
-      url: attachmentUrl(org.slug, id),
-    };
+      new Uint8Array(file.buffer),
+    );
+    return { ...saved, url: attachmentUrl(org.slug, saved.id) };
   }
 
   /** Readable by whoever may read its message, the person who uploaded it, and everyone when it is the logo. */

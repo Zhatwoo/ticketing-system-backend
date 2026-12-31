@@ -41,6 +41,7 @@ export class JobsService {
       this.deadlines(),
       this.closeResolved(),
       this.subscriptions(),
+      this.deleteCancelled(),
     ]);
     const failed = results.filter((r) => r.status === 'rejected');
     if (failed.length)
@@ -131,11 +132,11 @@ export class JobsService {
     ]);
   }
 
-  /** Paid time that ends gets a few days of grace; everything else that ends is suspended. Nothing is deleted. */
+  /** Paid time that ends gets a few days of grace; a trial that ends is suspended. */
   async subscriptions() {
     const suspended = await this.db.all<{ id: string }>(
       `update organizations set status = 'suspended'
-      where status in ('trialing', 'past_due', 'cancelled') and ends_at <= ? returning id`,
+      where status in ('trialing', 'past_due') and ends_at <= ? returning id`,
       now(),
     );
     const late = await this.db.all<{ id: string }>(
@@ -156,6 +157,30 @@ export class JobsService {
         (name) =>
           `The paid time of ${name} ended. Pay within ${GRACE_DAYS} days to keep working.`,
       );
+  }
+
+  /** The Billing page gave the owner this date when they cancelled. */
+  async deleteCancelled() {
+    const ended = await this.db.all<{
+      id: string;
+      name: string;
+      email: string | null;
+    }>(
+      `select o.id, o.name, u.email from organizations o
+      left join memberships m on m.organization_id = o.id and m.role = 'owner'
+      left join "user" u on u.id = m.user_id
+      where o.status = 'cancelled' and o.ends_at <= ? limit 5`,
+      now(),
+    );
+    for (const { email, ...org } of ended) {
+      await this.orgs.remove(org, 'Automation');
+      if (email)
+        this.outbox.mail(
+          email,
+          `${org.name} was deleted from SISTEAM`,
+          `You cancelled the plan of ${org.name}, and the time to come back is over. Its tickets, contacts, articles and files are deleted.`,
+        );
+    }
   }
 
   /** Not a notification a person can turn off: it is about the owner's own subscription. */

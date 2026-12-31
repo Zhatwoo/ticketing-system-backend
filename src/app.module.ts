@@ -20,8 +20,12 @@ import { PlatformController } from './platform/platform.controller';
 import { PortalController } from './portal/portal.controller';
 import { RefreshInterceptor } from './realtime/refresh.interceptor';
 import { ReportsController } from './reports/reports.controller';
+import { DataController } from './settings/data.controller';
+import { DomainsController } from './settings/domains.controller';
+import { DomainsService } from './settings/domains.service';
 import { ListsController } from './settings/lists.controller';
 import { SettingsController } from './settings/settings.controller';
+import { InboundService } from './tickets/inbound.service';
 import { AttachmentsController } from './tickets/attachments.controller';
 import { TicketsController } from './tickets/tickets.controller';
 import { TicketsService } from './tickets/tickets.service';
@@ -41,6 +45,8 @@ export class AppModule {
         ReportsController,
         BillingController,
         SettingsController,
+        DomainsController,
+        DataController,
         PortalController,
         PlatformController,
         // Last: /orgs/:org/:list would also match the routes above.
@@ -52,6 +58,8 @@ export class AppModule {
         OrgsService,
         Outbox,
         TicketsService,
+        InboundService,
+        DomainsService,
         JobsService,
         { provide: ENV, useValue: env },
         { provide: AUTH, useValue: auth },

@@ -46,7 +46,7 @@
 			"new_sqlite_classes": ["Room"]
 		}
 	],
-	// In dev nothing is sent: the terminal shows where each email was saved.
+	// Used only without RESEND_API_KEY and MAILJET_API_KEY. In dev it sends nothing: the terminal shows where each email was saved.
 	"send_email": [
 		{
 			"name": "EMAIL"

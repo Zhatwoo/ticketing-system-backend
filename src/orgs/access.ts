@@ -67,7 +67,14 @@ export class AccessGuard implements CanActivate {
           'select 1 from platform_admins where user_id = ?',
           user.id,
         ));
-      return admin ? true : forbidden();
+      if (!admin) return forbidden();
+      return user.twoFactorEnabled
+        ? true
+        : fail(
+            403,
+            'two_factor_required',
+            'Turn on two-factor login on your account page to open the platform area.',
+          );
     }
 
     const slug = request.params.org as string | undefined;

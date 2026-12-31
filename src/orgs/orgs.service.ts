@@ -1,6 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import type { BusinessDay } from '../business-time';
 import { Db } from '../db';
+import { ENV } from '../env';
+import type { Env } from '../env';
+import { DomainsService } from '../settings/domains.service';
 import {
   defaultAutomation,
   defaultHours,
@@ -44,7 +47,11 @@ const parse = <T>(json: unknown, otherwise: T) =>
 
 @Injectable()
 export class OrgsService {
-  constructor(private readonly db: Db) {}
+  constructor(
+    @Inject(ENV) private readonly env: Env,
+    private readonly db: Db,
+    private readonly domains: DomainsService,
+  ) {}
 
   async find(by: 'id' | 'slug', value: string): Promise<Org | null> {
     const row = await this.db.first<Record<string, unknown>>(
@@ -71,6 +78,24 @@ export class OrgsService {
       templates: parse(email_templates, defaultTemplates),
       features: parse<Feature[]>(features, []),
     } as Org;
+  }
+
+  /**
+   * Deletes a company for good. The row goes last: if something fails before it, the company can be deleted again.
+   * Invoices stay, because the law asks for them.
+   */
+  // shortcut: one statement deletes every row, split it when a company is too big for D1's 30 seconds
+  async remove({ id, name }: Pick<Org, 'id' | 'name'>, actor: string) {
+    await this.domains.release(id);
+    for (;;) {
+      const { objects } = await this.env.FILES.list({ prefix: `${id}/` });
+      if (!objects.length) break;
+      await this.env.FILES.delete(objects.map((o) => o.key));
+    }
+    await this.db.batch([
+      this.db.sql('delete from organizations where id = ?', id),
+      this.db.audit(null, actor, 'Deleted a company', name),
+    ]);
   }
 
   /** Business hours and holidays, for counting business time. */

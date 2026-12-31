@@ -1,6 +1,8 @@
 import { betterAuth } from 'better-auth';
-import { magicLink, twoFactor } from 'better-auth/plugins';
+import { APIError } from 'better-auth/api';
+import { captcha, magicLink, twoFactor } from 'better-auth/plugins';
 import type { Env } from '../env';
+import { sendEmail } from '../notifications/send-email';
 
 export const AUTH = Symbol('AUTH');
 export type Auth = ReturnType<typeof createAuth>;
@@ -9,9 +11,8 @@ export function createAuth(
   env: Env,
   waitUntil: (promise: Promise<unknown>) => void,
 ) {
-  const send = async (to: string, subject: string, text: string) => {
-    await env.EMAIL.send({ from: env.EMAIL_FROM, to, subject, text });
-  };
+  const send = (to: string, subject: string, text: string) =>
+    sendEmail(env, { to, subject, text });
 
   return betterAuth({
     appName: 'SISTEAM',
@@ -29,6 +30,25 @@ export function createAuth(
           'Reset your password',
           `Open this link to choose a new password:\n\n${url}\n\nIf you did not ask for this, ignore this email.`,
         ),
+    },
+    user: {
+      deleteUser: {
+        enabled: true,
+        beforeDelete: async ({ id }) => {
+          const owned = await env.DB.prepare(
+            `select o.name from memberships m join organizations o on o.id = m.organization_id
+            where m.user_id = ? and m.role = 'owner'`,
+          )
+            .bind(id)
+            .first<{ name: string }>();
+          // Nobody else could manage it any more.
+          if (owned)
+            throw new APIError('CONFLICT', {
+              code: 'OWNS_COMPANY',
+              message: `You own ${owned.name}. Give it to someone else or delete it first.`,
+            });
+        },
+      },
     },
     emailVerification: {
       sendOnSignUp: true,
@@ -63,6 +83,22 @@ export function createAuth(
         },
       }),
       twoFactor(),
+      ...(env.TURNSTILE_SECRET_KEY
+        ? [
+            captcha({
+              provider: 'cloudflare-turnstile',
+              secretKey: env.TURNSTILE_SECRET_KEY,
+              // Everything a visitor can use to try passwords or to make us send an email.
+              endpoints: [
+                '/sign-up/email',
+                '/sign-in/email',
+                '/sign-in/magic-link',
+                '/request-password-reset',
+                '/send-verification-email',
+              ],
+            }),
+          ]
+        : []),
     ],
     verification: { storeIdentifier: 'hashed' },
     // In D1, because each Worker instance has its own memory.
