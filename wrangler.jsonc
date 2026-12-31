@@ -1,0 +1,64 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "ticketing-system-backend",
+	// Compiled by Nest first: Wrangler's own bundler drops the decorator metadata that injection needs.
+	"main": "dist/worker.js",
+	"build": {
+		"command": "npm run build",
+		"watch_dir": "src"
+	},
+	"compatibility_date": "2026-12-01",
+	"dev": {
+		"port": 3001
+	},
+	// The database already exists on Cloudflare. Run new migrations with: wrangler d1 migrations apply DB --remote
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "ticketing",
+			"migrations_dir": "migrations",
+			"database_id": "8a37dd56-4d8e-43ba-b78b-05b5819e8570"
+		}
+	],
+	// Attachments and logos. Create it once with: wrangler r2 bucket create ticketing-files
+	"r2_buckets": [
+		{
+			"binding": "FILES",
+			"bucket_name": "ticketing-files"
+		}
+	],
+	// SLA warnings, closing resolved tickets, and plans that ended. Try it in dev: curl localhost:3001/cdn-cgi/handler/scheduled
+	"triggers": {
+		"crons": ["*/5 * * * *"]
+	},
+	// Live updates: one room for each company.
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "ROOMS",
+				"class_name": "Room"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["Room"]
+		}
+	],
+	// In dev nothing is sent: the terminal shows where each email was saved.
+	"send_email": [
+		{
+			"name": "EMAIL"
+		}
+	],
+	// Nest imports these only if they are used, but the bundler needs every import to resolve.
+	// Remove a line when you install that package.
+	"alias": {
+		"@nestjs/microservices": "./dist/optional-package.js",
+		"@nestjs/microservices/microservices-module.js": "./dist/optional-package.js",
+		"@nestjs/websockets/socket-module.js": "./dist/optional-package.js",
+		"class-transformer": "./dist/optional-package.js",
+		"class-validator": "./dist/optional-package.js"
+	}
+}
