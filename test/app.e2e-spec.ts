@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { jest } from '@jest/globals';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -12,7 +13,9 @@ import { createAuth } from './../src/auth/auth';
 import type { Auth } from './../src/auth/auth';
 import type { Env } from './../src/env';
 import { JobsService } from './../src/jobs.service';
+import { portalRedirect } from './../src/settings/domains.service';
 import { setupApp } from './../src/setup';
+import { InboundService } from './../src/tickets/inbound.service';
 
 const ORIGIN = 'http://localhost:3000';
 const PASSWORD = 'correct horse battery';
@@ -28,7 +31,14 @@ describe('API (e2e, on a local D1 database)', () => {
   let app: NestExpressApplication;
   let auth: Auth;
   let db: D1Database;
-  const emails: { to: string; subject: string; text: string }[] = [];
+  let env: Env;
+  const emails: {
+    to: string;
+    subject: string;
+    text: string;
+    replyTo?: string;
+    headers?: Record<string, string>;
+  }[] = [];
   let pending: Promise<unknown>[] = [];
 
   beforeAll(async () => {
@@ -51,7 +61,7 @@ describe('API (e2e, on a local D1 database)', () => {
       envFiles: ['.env.example'],
     });
     db = platform.env.DB;
-    const env = {
+    env = {
       DB: db,
       FILES: platform.env.FILES,
       PAYMONGO_WEBHOOK_SECRET: 'whsk_test',
@@ -60,7 +70,9 @@ describe('API (e2e, on a local D1 database)', () => {
       },
       EMAIL_FROM: 'no-reply@example.com',
       WEB_ORIGIN: ORIGIN,
-      BETTER_AUTH_SECRET: 'Zk3v9QmX7rT1pLw8sYb5NcHd2FgJ6uRa',
+      BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
+      CLOUDFLARE_API_TOKEN: 'token',
+      CLOUDFLARE_ZONE_ID: 'zone',
     } as unknown as Env;
     const background = (promise: Promise<unknown>) => pending.push(promise);
     auth = createAuth(env, background);
@@ -218,9 +230,8 @@ describe('API (e2e, on a local D1 database)', () => {
     expect((await call(url)).cookies).not.toContain('session_token');
   });
 
-  it('asks for the second factor, and sends no login link around it', async () => {
-    const email = 'two@example.com';
-    const { cookie } = await register(email);
+  /** Turns on two-factor login. Gives the secret and the new session. */
+  async function secondFactor(cookie: string) {
     const enabled = await call(
       '/two-factor/enable',
       { password: PASSWORD },
@@ -235,6 +246,12 @@ describe('API (e2e, on a local D1 database)', () => {
       cookie,
     );
     expect(confirmed.status).toBe(200);
+    return { secret, cookie: confirmed.cookies };
+  }
+
+  it('asks for the second factor, and sends no login link around it', async () => {
+    const email = 'two@example.com';
+    const { secret } = await secondFactor((await register(email)).cookie);
 
     const signIn = await call('/sign-in/email', { email, password: PASSWORD });
     expect(JSON.parse(signIn.text)).toMatchObject({ twoFactorRedirect: true });
@@ -765,13 +782,310 @@ describe('API (e2e, on a local D1 database)', () => {
       .bind(owner.id)
       .run();
     const { id } = await api(owner, 'get', base, 200);
-    await api(owner, 'patch', `/platform/organizations/${id}`, 200, {
+    expect(await api(owner, 'get', '/platform/summary', 403)).toMatchObject({
+      code: 'two_factor_required',
+    });
+    const admin = await secondFactor(owner.cookie);
+    await api(admin, 'patch', `/platform/organizations/${id}`, 200, {
       suspended: false,
     });
     await run();
-    await api(owner, 'patch', base, 200, { name: 'New' });
+    await api(admin, 'patch', base, 200, { name: 'New' });
     for (const page of ['summary', 'organizations', 'invoices', 'audit-logs'])
-      await api(owner, 'get', `/platform/${page}`, 200);
+      await api(admin, 'get', `/platform/${page}`, 200);
+  });
+
+  // ---------------------------------------------------------------- email in
+
+  /** Hands an email to the app the way Cloudflare Email Routing does. Returns the refusal, if any. */
+  async function arrive(
+    from: string,
+    to: string,
+    lines: string[],
+    headers: Record<string, string> = {},
+  ) {
+    let refused: string | null = null;
+    const all = { From: from, To: to, ...headers };
+    const raw = [
+      ...Object.entries(all).map(([k, v]) => `${k}: ${v}`),
+      ...lines,
+    ].join('\r\n');
+    await app.get(InboundService).receive({
+      from: 'forwarder@example.org',
+      to,
+      headers: new Headers(all),
+      raw: new Response(raw).body!,
+      setReject: (reason) => (refused = reason),
+    });
+    await Promise.all(pending);
+    pending = [];
+    return refused;
+  }
+
+  it('turns an email into a ticket, and a reply into a message', async () => {
+    const { owner, base } = await company('mailed');
+    const to = 'mailed@example.com';
+    const settings = `${base}/email-settings`;
+    expect(await api(owner, 'get', settings, 200)).toMatchObject({
+      inboundAddress: to,
+      forwardingVerified: false,
+    });
+
+    const first = [
+      'Subject: No  internet',
+      'Message-ID: <one@x>',
+      'Content-Type: multipart/mixed; boundary=b',
+      '',
+      '--b',
+      'Content-Type: text/html',
+      '',
+      '<p>It is down<br>since noon</p><script>alert(1)</script>',
+      '--b',
+      'Content-Type: text/plain',
+      'Content-Disposition: attachment; filename="log.txt"',
+      '',
+      'line',
+      '--b',
+      'Content-Type: application/x-msdownload',
+      'Content-Disposition: attachment; filename="bad.exe"',
+      '',
+      'MZ',
+      '--b--',
+    ];
+    const ben = 'Ben <Ben@Client.example>';
+    expect(await arrive(ben, to, first)).toBeNull();
+    // The same email again, as when the first try timed out.
+    expect(await arrive(ben, to, first)).toBeNull();
+    const { items } = await api(owner, 'get', `${base}/tickets`, 200);
+    expect(items).toMatchObject([
+      {
+        subject: 'No internet',
+        channel: 'email',
+        requester: { name: 'Ben', email: 'ben@client.example' },
+      },
+    ]);
+    const path = `${base}/tickets/${items[0].number}`;
+    const opened = await api(owner, 'get', path, 200);
+    expect(opened.messages).toMatchObject([
+      {
+        body: expect.stringMatching(
+          /^It is down\nsince noon\n\n\[Files left out.*bad\.exe\]$/,
+        ),
+        attachments: [{ fileName: 'log.txt' }],
+      },
+    ]);
+    const received = emails.find((e) => e.to === 'ben@client.example')!;
+    expect(received.headers).toEqual({ 'Auto-Submitted': 'auto-generated' });
+    const reply = received.replyTo!;
+    expect(reply).toMatch(/^reply\+[0-9a-f]{32}@example\.com$/);
+    expect(await api(owner, 'get', settings, 200)).toMatchObject({
+      forwardingVerified: true,
+    });
+
+    const answer = [
+      'Subject: Re: No internet',
+      '',
+      'It works now.',
+      '',
+      'On Mon, 28 Dec 2026, mailed <no-reply@example.com> wrote:',
+      '',
+      '> We got your message',
+    ];
+    expect(await arrive('eve@client.example', reply, answer)).toMatch(/Only/);
+    expect(
+      await arrive(ben, `reply+${'0'.repeat(32)}@example.com`, answer),
+    ).toMatch(/not exist/);
+    expect(await arrive(ben, 'nobody@example.com', answer)).toMatch(
+      /not exist/,
+    );
+    await arrive(ben, reply, answer, { 'Auto-Submitted': 'auto-replied' });
+    expect((await api(owner, 'get', path, 200)).messages).toHaveLength(1);
+    expect(await arrive(ben, reply, answer)).toBeNull();
+    const { messages } = await api(owner, 'get', path, 200);
+    expect(messages.map((m: { body: string }) => m.body).at(-1)).toBe(
+      'It works now.',
+    );
+
+    await api(owner, 'patch', path, 200, { status: 'open' });
+    await api(owner, 'patch', path, 200, { status: 'resolved' });
+    await db
+      .prepare(`update tickets set status = 'closed' where id = ?`)
+      .bind(items[0].id)
+      .run();
+    expect(await arrive(ben, reply, answer)).toBeNull();
+    const after = await api(owner, 'get', path, 200);
+    expect(after.messages).toHaveLength(2);
+    expect(after.linked).toMatchObject([{ subject: 'Re: No internet' }]);
+  });
+
+  it('refuses a person who sends too many emails', async () => {
+    await company('flooded');
+    const send = () =>
+      arrive('spam@example.net', 'flooded@example.com', ['', 'Buy']);
+    for (let i = 0; i < 30; i++) expect(await send()).toBeNull();
+    expect(await send()).toMatch(/Too many/);
+  });
+
+  // ---------------------------------------------------------------- data of people and companies
+
+  it('gives people their data and deletes their account, but not while they own a company', async () => {
+    const { owner, customer, base } = await company('people');
+    const { number } = await api(
+      customer,
+      'post',
+      `${base}/tickets`,
+      201,
+      ticket,
+    );
+    await api(owner, 'post', `${base}/tickets/${number}/messages`, 201, {
+      body: 'Difficult customer',
+      isInternal: true,
+      attachmentIds: [],
+    });
+    const mine = await api(customer, 'get', '/me/export', 200);
+    expect(mine).toMatchObject({
+      account: { email: 'customer@people.example.com' },
+      tickets: [{ number }],
+      conversations: [{ number, isMine: 1 }],
+    });
+    expect(JSON.stringify(mine)).not.toContain('Difficult');
+
+    const remove = (cookie: string, password = PASSWORD) =>
+      call('/delete-user', { password }, cookie);
+    expect((await remove(owner.cookie)).status).toBe(409);
+    expect((await remove(customer.cookie, 'wrong password')).status).toBe(400);
+    expect((await remove(customer.cookie)).status).toBe(200);
+    await me('', customer.cookie).expect(401);
+    // The company keeps its ticket.
+    await api(owner, 'get', `${base}/tickets/${number}`, 200);
+  });
+
+  it('exports a company without its secrets, then deletes it with its files', async () => {
+    const { owner, customer, base } = await company('leaving');
+    await upgrade('leaving');
+    const { secret } = await api(owner, 'post', `${base}/api-keys`, 201, {
+      name: 'k',
+    });
+    await api(customer, 'post', `${base}/tickets`, 201, ticket);
+    const { body: file } = await request(app.getHttpServer())
+      .post(`/api/v1${base}/attachments`)
+      .set('Cookie', owner.cookie)
+      .attach('file', Buffer.from('x'), 'a.txt')
+      .expect(201);
+    const { id } = await api(owner, 'get', base, 200);
+
+    await api(customer, 'get', `${base}/export`, 403);
+    const data = await api(owner, 'get', `${base}/export`, 200);
+    expect(data).toMatchObject({
+      members: [{}, {}],
+      tickets: [{ subject: ticket.subject }],
+      attachments: [{ file_name: 'a.txt', url: file.url }],
+      api_keys: [{ name: 'k' }],
+    });
+    expect(JSON.stringify(data)).not.toMatch(
+      new RegExp(`reply_token|_hash|${secret}`),
+    );
+
+    await api(customer, 'delete', base, 403, { slug: 'leaving' });
+    await api(owner, 'delete', base, 400, { slug: 'other' });
+    expect(await env.FILES.head(`${id}/${file.id}`)).not.toBeNull();
+    await api(owner, 'delete', base, 200, { slug: 'leaving' });
+    await api(owner, 'get', base, 404);
+    expect(await env.FILES.head(`${id}/${file.id}`)).toBeNull();
+    for (const table of ['tickets', 'contacts', 'memberships', 'attachments'])
+      expect(
+        await db
+          .prepare(
+            `select count(*) as n from ${table} where organization_id = ?`,
+          )
+          .bind(id)
+          .first('n'),
+      ).toBe(0);
+  });
+
+  it('deletes a cancelled company on the promised date, not before', async () => {
+    const { owner, base } = await company('cancelled');
+    await api(owner, 'post', `${base}/billing/cancel`, 201);
+    const jobs = app.get(JobsService);
+    await jobs.run();
+    await api(owner, 'get', base, 200);
+    await db
+      .prepare(`update organizations set ends_at = 1 where slug = 'cancelled'`)
+      .run();
+    await jobs.run();
+    await api(owner, 'get', base, 404);
+    expect(emails.at(-1)).toMatchObject({
+      to: 'owner@cancelled.example.com',
+      subject: 'cancelled was deleted from SISTEAM',
+    });
+  });
+
+  it('asks for Turnstile on login once it has a secret', async () => {
+    const guarded = createAuth(
+      { ...env, TURNSTILE_SECRET_KEY: 'secret' },
+      () => {},
+    );
+    const res = await guarded.handler(
+      new Request(`${ORIGIN}/api/auth/sign-in/email`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: ORIGIN },
+        body: JSON.stringify({ email: 'ana@example.com', password: PASSWORD }),
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: 'MISSING_RESPONSE' });
+  });
+
+  it('connects a custom domain and sends its visitors to the portal', async () => {
+    const { owner, base } = await company('branded');
+    const other = await company('copycat');
+    const path = `${base}/custom-domain`;
+    const domain = 'support.branded.example.net';
+    await api(owner, 'put', path, 403, { domain });
+    await upgrade('branded');
+    await upgrade('copycat');
+
+    const real = globalThis.fetch;
+    const calls: string[] = [];
+    const spy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!url.startsWith('https://api.cloudflare.com/'))
+          return real(input, init);
+        calls.push(`${init?.method} ${url.split('/zones/')[1]}`);
+        return Response.json({
+          result: { id: 'h1', status: 'active', ssl: { status: 'active' } },
+        });
+      });
+    try {
+      for (const bad of ['localhost', 'https://a.com', 'mail.example.com'])
+        await api(owner, 'put', path, 400, { domain: bad });
+      await api(owner, 'put', path, 200, { domain });
+      await api(owner, 'put', path, 409, { domain: 'two.example.net' });
+      await api(other.owner, 'put', `${other.base}/custom-domain`, 409, {
+        domain,
+      });
+      expect(await api(owner, 'get', path, 200)).toEqual({
+        isAvailable: true,
+        domain,
+        target: 'localhost',
+        isActive: true,
+      });
+      expect(await portalRedirect(env, domain)).toBe(
+        `${ORIGIN}/portal/branded`,
+      );
+      expect(await portalRedirect(env, 'else.example.net')).toBeNull();
+      await api(owner, 'delete', path, 200);
+      expect(await portalRedirect(env, domain)).toBeNull();
+      expect(calls).toEqual([
+        'POST zone/custom_hostnames',
+        'GET zone/custom_hostnames/h1',
+        'DELETE zone/custom_hostnames/h1',
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

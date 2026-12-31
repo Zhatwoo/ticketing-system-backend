@@ -7,7 +7,9 @@ import { createAuth } from './auth/auth';
 import type { Auth } from './auth/auth';
 import type { Env } from './env';
 import { JobsService } from './jobs.service';
+import { portalRedirect } from './settings/domains.service';
 import { setupApp } from './setup';
+import { InboundService } from './tickets/inbound.service';
 
 export { Room } from './realtime/room';
 
@@ -50,8 +52,13 @@ async function listen(request: Request, env: Env, auth: Auth, slug: string) {
 
 export default {
   async fetch(request: Request, env: Env) {
+    const { pathname, hostname } = new URL(request.url);
+    // This Worker has only API routes, so any other page was asked for on a company's own domain.
+    if (!pathname.startsWith('/api/')) {
+      const portal = await portalRedirect(env, hostname);
+      if (portal) return Response.redirect(portal, 302);
+    }
     const { auth } = await start(env);
-    const { pathname } = new URL(request.url);
     if (pathname.startsWith('/api/auth/')) return auth.handler(request);
     // Answered here, before Nest: node:http on Workers has no 'upgrade' event.
     const [, slug] = /^\/api\/v1\/orgs\/([^/]+)\/events$/.exec(pathname) ?? [];
@@ -63,5 +70,10 @@ export default {
   async scheduled(_: unknown, env: Env) {
     const { app } = await start(env);
     await app.get(JobsService).run();
+  },
+
+  async email(message: ForwardableEmailMessage, env: Env) {
+    const { app } = await start(env);
+    await app.get(InboundService).receive(message);
   },
 };

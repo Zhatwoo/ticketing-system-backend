@@ -143,6 +143,9 @@ const requesterOf = (t: Row) => ({
 export const attachmentUrl = (slug: string, id: string) =>
   `/api/v1/orgs/${slug}/attachments/${id}`;
 
+/** Given when a ticket or reply arrives as an email. */
+export type ByEmail = { messageId: string | null };
+
 /** Someone who opened the ticket this recently counts as looking at it. */
 const VIEWING = 5 * 60;
 
@@ -197,14 +200,14 @@ export class TicketsService {
 
   // ---------------------------------------------------------------- reading
 
-  /** Requesters only ever find their own tickets. */
+  /** Requesters only ever find their own tickets. An email sender without an account goes by their contact's id. */
   private async load(ctx: Ctx, numbers: number[]) {
     const rows = await this.db.all<Row>(
       `${SELECT} where t.organization_id = ? and t.number in (select value from json_each(?))
-      ${isStaff(ctx.role) ? '' : 'and c.user_id = ?'}`,
+      ${isStaff(ctx.role) ? '' : 'and (c.user_id = ? or c.id = ?)'}`,
       ctx.org.id,
       JSON.stringify(numbers),
-      ...(isStaff(ctx.role) ? [] : [ctx.user.id]),
+      ...(isStaff(ctx.role) ? [] : [ctx.user.id, ctx.user.id]),
     );
     return rows.map(fromDb);
   }
@@ -515,24 +518,29 @@ export class TicketsService {
   }
 
   /** Files are uploaded first and belong to nobody's message until this runs. */
-  private claimFiles({ org, user }: Ctx, messageId: string, ids: string[]) {
+  private claimFiles(
+    { org, user }: Ctx,
+    messageId: string,
+    ids: string[],
+    byEmail?: ByEmail,
+  ) {
     return this.db.sql(
       `update attachments set message_id = ? where organization_id = ? and message_id is null
         and uploaded_by is ? and id in (select value from json_each(?))`,
       messageId,
       org.id,
-      user.isKey ? null : user.id,
+      user.isKey || byEmail ? null : user.id,
       JSON.stringify(ids),
     );
   }
 
-  async create(ctx: Ctx, input: NewTicket) {
+  async create(ctx: Ctx, input: NewTicket, byEmail?: ByEmail) {
     const { org, user } = ctx;
     const staff = isStaff(ctx.role);
     if (user.isKey && !input.requesterEmail)
       fail(400, 'invalid_input', 'requesterEmail is required.');
     const [customFields, schedule, old] = await Promise.all([
-      this.answers(org, input.customFields ?? {}, !staff),
+      this.answers(org, input.customFields ?? {}, !staff && !byEmail),
       this.orgs.schedule(org),
       input.followUpTo === undefined ? null : this.one(ctx, input.followUpTo),
       this.mustExist(org, 'categories', input.categoryId, 'category'),
@@ -549,7 +557,7 @@ export class TicketsService {
       name,
     ).first<ContactRef>())!;
 
-    const channel = staff ? 'agent' : 'portal';
+    const channel = byEmail ? 'email' : staff ? 'agent' : 'portal';
     const draft = await this.route(org, {
       subject: input.subject,
       requesterEmail: requester.email,
@@ -595,16 +603,17 @@ export class TicketsService {
         createdAt,
       ),
       this.db.sql(
-        `insert into ticket_messages (id, organization_id, ticket_id, author_contact_id, body, created_at)
-        values (?, ?, ?, ?, ?, ?)`,
+        `insert into ticket_messages (id, organization_id, ticket_id, author_contact_id, body, email_message_id, created_at)
+        values (?, ?, ?, ?, ?, ?, ?)`,
         messageId,
         org.id,
         id,
         requester.id,
         input.description,
+        byEmail?.messageId ?? null,
         createdAt,
       ),
-      this.claimFiles(ctx, messageId, input.attachmentIds),
+      this.claimFiles(ctx, messageId, input.attachmentIds, byEmail),
       this.event(org, id, user.name, 'created the ticket'),
       ...(draft.assignee
         ? [
@@ -806,7 +815,7 @@ export class TicketsService {
     return { updated: edits.length, skipped: found.length - edits.length };
   }
 
-  async reply(ctx: Ctx, number: number, input: NewMessage) {
+  async reply(ctx: Ctx, number: number, input: NewMessage, byEmail?: ByEmail) {
     const { org, user } = ctx;
     const staff = isStaff(ctx.role);
     if (input.isInternal && !staff) forbidden();
@@ -853,7 +862,7 @@ export class TicketsService {
       [
         this.db.sql(
           `insert into ticket_messages (id, organization_id, ticket_id, author_user_id, author_contact_id, author_name,
-            body, is_internal, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            body, is_internal, email_message_id, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           id,
           org.id,
           t.id,
@@ -862,9 +871,10 @@ export class TicketsService {
           user.isKey ? user.name : null,
           input.body,
           input.isInternal ? 1 : 0,
+          byEmail?.messageId ?? null,
           now(),
         ),
-        this.claimFiles(ctx, id, input.attachmentIds),
+        this.claimFiles(ctx, id, input.attachmentIds, byEmail),
       ],
       input.isInternal ? [] : ['ticket.replied'],
     );

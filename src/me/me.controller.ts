@@ -36,6 +36,76 @@ export class MeController {
     };
   }
 
+  /** Everything about this person that they may read anyway. Internal notes of others are not theirs. */
+  @Get('export')
+  async export(@CurrentUser() user: User) {
+    const all = (query: string) => this.db.all(query, user.id);
+    const mine = `from tickets t join contacts c on c.organization_id = t.organization_id and c.id = t.requester_id
+      join organizations o on o.id = t.organization_id`;
+    const [
+      [account],
+      sessions,
+      companies,
+      contacts,
+      tickets,
+      conversations,
+      written,
+      files,
+      notifications,
+      [preferences],
+    ] = await Promise.all([
+      all(
+        `select name, email, emailVerified, twoFactorEnabled, createdAt from "user" where id = ?`,
+      ),
+      all(
+        'select createdAt, expiresAt, ipAddress, userAgent from session where userId = ?',
+      ),
+      all(
+        `select o.name, o.slug, m.role, m.is_active as isActive from memberships m
+        join organizations o on o.id = m.organization_id where m.user_id = ?`,
+      ),
+      all(
+        `select o.name as company, c.name, c.email, c.phone, c.created_at as createdAt from contacts c
+        join organizations o on o.id = c.organization_id where c.user_id = ?`,
+      ),
+      all(
+        `select o.name as company, t.number, t.subject, t.status, t.custom_fields as customFields,
+          t.rating_score as ratingScore, t.rating_comment as ratingComment, t.created_at as createdAt
+        ${mine} where c.user_id = ? order by t.created_at`,
+      ),
+      all(
+        `select o.name as company, t.number, m.author_contact_id is not null as isMine, m.body, m.created_at as createdAt
+        ${mine} join ticket_messages m on m.organization_id = t.organization_id and m.ticket_id = t.id
+        where c.user_id = ? and m.is_internal = 0 order by m.created_at`,
+      ),
+      all(
+        `select o.name as company, t.number, m.body, m.is_internal as isInternal, m.created_at as createdAt
+        from ticket_messages m join tickets t on t.id = m.ticket_id join organizations o on o.id = m.organization_id
+        where m.author_user_id = ? order by m.created_at`,
+      ),
+      all(
+        `select file_name as fileName, size, content_type as contentType, created_at as createdAt
+        from attachments where uploaded_by = ? order by created_at`,
+      ),
+      all(
+        'select text, created_at as createdAt from notifications where user_id = ? order by created_at',
+      ),
+      all('select preferences from notification_preferences where user_id = ?'),
+    ]);
+    return {
+      account,
+      sessions,
+      companies,
+      contacts,
+      tickets,
+      conversations,
+      repliesAsStaff: written,
+      files,
+      notifications,
+      notificationPreferences: preferences ?? null,
+    };
+  }
+
   /** Staff see the count of every open ticket, requesters only their own. */
   @Get('organizations')
   organizations(@CurrentUser() user: User) {

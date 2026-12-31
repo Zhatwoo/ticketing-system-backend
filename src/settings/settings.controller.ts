@@ -14,7 +14,7 @@ import { Db, newId, newSecret, now, sha256 } from '../db';
 import { ENV } from '../env';
 import type { Env } from '../env';
 import { notFound } from '../errors';
-import { signatureOf } from '../notifications/outbox';
+import { mailDomain, signatureOf } from '../notifications/outbox';
 import { Access, InOrg, Needs } from '../orgs/access';
 import type { Ctx } from '../orgs/access';
 import { defaultTemplates, templateIds } from '../orgs/defaults';
@@ -123,11 +123,15 @@ export class SettingsController {
 
   @Access('admin')
   @Get('email-settings')
-  email(@InOrg() { org }: Ctx) {
+  async email(@InOrg() { org }: Ctx) {
+    const received = await this.db.first(
+      `select 1 from tickets where organization_id = ? and channel = 'email' limit 1`,
+      org.id,
+    );
     return {
-      inboundAddress: `${org.slug}@${this.env.EMAIL_FROM.split('@').at(-1)}`,
-      // shortcut: incoming email is not read yet, so forwarding cannot be verified; needs Email Routing on a real domain
-      forwardingVerified: false,
+      inboundAddress: `${org.slug}@${mailDomain(this.env)}`,
+      // An email that became a ticket is the proof that emails arrive.
+      forwardingVerified: received !== null,
       signature: signatureOf(org),
       templates: org.templates,
     };

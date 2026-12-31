@@ -4,6 +4,7 @@ import { BACKGROUND, ENV } from '../env';
 import type { Background, Env } from '../env';
 import type { TemplateId } from '../orgs/defaults';
 import type { Org } from '../orgs/orgs.service';
+import { sendEmail } from './send-email';
 
 export const notificationEvents = [
   'new_ticket',
@@ -40,6 +41,10 @@ export const webhookEvents = [
 ] as const;
 export type WebhookEvent = (typeof webhookEvents)[number];
 
+/** Starts the address that takes replies to one ticket. A company's address never has a "+". */
+export const REPLY = 'reply+';
+export const mailDomain = (env: Env) => env.EMAIL_FROM.split('@').at(-1)!;
+
 /** Requesters hear about these through the company's own email templates instead. */
 const templated = new Set<NotificationEvent>(['agent_reply', 'resolved']);
 
@@ -68,19 +73,20 @@ export class Outbox {
     subject: string,
     text: string,
     from?: { name: string; replyTo: string },
+    automatic = true,
   ) {
     // The contact was erased.
     if (!to.includes('@')) return;
     this.later(
       'Email not sent',
-      this.env.EMAIL.send({
-        from: from
-          ? { email: this.env.EMAIL_FROM, name: from.name }
-          : this.env.EMAIL_FROM,
+      sendEmail(this.env, {
+        fromName: from?.name,
         to,
         subject,
         text,
-        ...(from?.replyTo && { replyTo: from.replyTo }),
+        replyTo: from?.replyTo,
+        // Tells other mail systems not to answer, or two of them could keep answering each other.
+        ...(automatic && { headers: { 'Auto-Submitted': 'auto-generated' } }),
       }),
     );
   }
@@ -139,7 +145,7 @@ export class Outbox {
   /** One of the emails an admin can edit on the Email settings page. */
   async mailRequester(
     org: Org,
-    ticket: { number: number; subject: string },
+    ticket: { id: string; number: number; subject: string },
     requester: Requester,
     templateId: TemplateId,
     message = '',
@@ -158,7 +164,12 @@ export class Outbox {
       if (preferences[event]?.email === false) return;
     }
     const template = org.templates.find((t) => t.id === templateId);
-    if (!template) return;
+    const secret = await this.db.first<{ token: string }>(
+      'select reply_token as token from tickets where organization_id = ? and id = ?',
+      org.id,
+      ticket.id,
+    );
+    if (!template || !secret) return;
     const url = `${this.env.WEB_ORIGIN}/portal/${org.slug}/tickets/${ticket.number}`;
     const values: Record<string, string> = {
       'ticket.subject': ticket.subject,
@@ -172,7 +183,11 @@ export class Outbox {
       requester.email,
       fill(template.subject, values),
       `${fill(template.body, values)}\n\n${signatureOf(org)}`,
-      { name: org.name, replyTo: org.supportEmail },
+      {
+        name: org.name,
+        replyTo: `${REPLY}${secret.token}@${mailDomain(this.env)}`,
+      },
+      templateId !== 'reply',
     );
   }
 
